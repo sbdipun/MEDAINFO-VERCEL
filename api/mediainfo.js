@@ -201,20 +201,23 @@ async function handleUrlAnalysis(bodyBuffer, res) {
       }
     }
 
-    // Download first 10MB
-    const { buffer, filename, fileSize } = await downloadFirst10MB(downloadUrl);
+    // Create range-backed remote reader so MediaInfo gets the actual file size and can seek to headers/tail
+    const remote = await createRemoteMediaReader(downloadUrl);
 
-    // Analyze with MediaInfo
-    const mediaInfo = await analyzeWithMediaInfo(buffer);
+    // Analyze with MediaInfo using actual file size + on-demand range reads
+    const mediaInfo = await analyzeWithMediaInfo({
+      getSize: remote.getSize,
+      readChunk: remote.readChunk
+    });
 
     // Get file info
     const fileInfo = {
       url: url,
-      filename: filename,
-      size: fileSize,
-      sizeFormatted: formatBytes(fileSize),
+      filename: remote.filename,
+      size: remote.fileSize,
+      sizeFormatted: formatBytes(remote.fileSize),
       type: 'url',
-      isPartial: buffer.length < fileSize
+      isPartial: remote.isPartial()
     };
 
     return res.status(200).json({
@@ -256,183 +259,184 @@ function isPrivateUrl(parsedUrl) {
   
   return false;
 }
-async function downloadFirst10MB(url) {
-  const maxSize = 5 * 1024 * 1024; // 5MB for faster processing
+function parseFilenameFromResponse(response, url) {
+  const contentDisposition = response.headers.get('content-disposition');
+  if (contentDisposition) {
+    const filenameMatch = contentDisposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+    if (filenameMatch && filenameMatch[1]) {
+      return filenameMatch[1].replace(/['"]/g, '');
+    }
+  }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, 45000); // 45 second timeout
-
+  const urlPath = new URL(url).pathname;
+  const rawName = urlPath.split('/').pop() || 'unknown';
   try {
-    console.log('Starting download from:', url);
-    console.log('Max download size:', maxSize, 'bytes');
-
-    // Try range request first
-    const response = await fetch(url, {
-      headers: {
-        'Range': `bytes=0-${maxSize - 1}`,
-        'User-Agent': 'Mozilla/5.0 (compatible; MediaInfo-Bot/1.0)'
-      },
-      signal: controller.signal
-    });
-
-    console.log('Response status:', response.status);
-    console.log('Content-Length:', response.headers.get('content-length'));
-    console.log('Accept-Ranges:', response.headers.get('accept-ranges'));
-
-    // Extract filename from Content-Disposition or URL
-    let filename = 'unknown';
-    const contentDisposition = response.headers.get('content-disposition');
-    if (contentDisposition) {
-      const filenameMatch = contentDisposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
-      if (filenameMatch && filenameMatch[1]) {
-        filename = filenameMatch[1].replace(/['"]/g, '');
-      }
-    }
-    if (filename === 'unknown') {
-      // Extract from URL
-      const urlPath = new URL(url).pathname;
-      filename = urlPath.split('/').pop() || 'unknown';
-      // Decode URL encoding
-      filename = decodeURIComponent(filename);
-    }
-
-    // Get total file size from Content-Length or Content-Range
-    let fileSize = null;
-    const contentRange = response.headers.get('content-range');
-    if (contentRange) {
-      const match = contentRange.match(/bytes \d+-\d+\/(\d+)/);
-      if (match) fileSize = parseInt(match[1]);
-    }
-    if (!fileSize) {
-      const contentLength = response.headers.get('content-length');
-      if (contentLength) fileSize = parseInt(contentLength);
-    }
-
-    if (!response.ok && response.status !== 206) {
-      console.log('Range request failed, trying full request');
-      clearTimeout(timeout);
-
-      // Range not supported, download full file but limit size
-      const timeout2 = setTimeout(() => controller.abort(), 45000);
-
-      const fullResponse = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; MediaInfo-Bot/1.0)'
-        },
-        signal: controller.signal
-      });
-
-      if (!fullResponse.ok) {
-        throw new Error(`HTTP ${fullResponse.status}: ${fullResponse.statusText}`);
-      }
-
-      // Get filesize from full response if not already set
-      if (!fileSize) {
-        const fullContentLength = fullResponse.headers.get('content-length');
-        if (fullContentLength) fileSize = parseInt(fullContentLength);
-      }
-
-      // Use arrayBuffer for reliable download in serverless
-      console.log('Downloading with arrayBuffer...');
-      const arrayBuffer = await fullResponse.arrayBuffer();
-      console.log('Downloaded:', arrayBuffer.byteLength, 'bytes');
-
-      clearTimeout(timeout2);
-
-      // Limit to maxSize
-      const limitedBuffer = arrayBuffer.byteLength > maxSize
-        ? arrayBuffer.slice(0, maxSize)
-        : arrayBuffer;
-
-      return {
-        buffer: Buffer.from(limitedBuffer),
-        filename,
-        fileSize: fileSize || arrayBuffer.byteLength
-      };
-    }
-
-    // Range request succeeded - use arrayBuffer
-    console.log('Range request succeeded, downloading...');
-    const arrayBuffer = await response.arrayBuffer();
-    console.log('Downloaded:', arrayBuffer.byteLength, 'bytes');
-
-    clearTimeout(timeout);
-
-    return {
-      buffer: Buffer.from(arrayBuffer),
-      filename,
-      fileSize: fileSize || arrayBuffer.byteLength
-    };
-
-  } catch (error) {
-    clearTimeout(timeout);
-    console.error('Download error:', error);
-
-    if (error.name === 'AbortError') {
-      throw new Error('Download timed out after 45 seconds - file may be too large or connection too slow');
-    }
-    throw new Error(`Download failed: ${error.message}`);
+    return decodeURIComponent(rawName);
+  } catch {
+    return rawName;
   }
 }
 
-// Helper function to convert Node.js stream to buffer with size limit
-async function streamToBuffer(stream, maxSize) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let downloaded = 0;
-    let lastLog = Date.now();
+function parseTotalSizeFromResponse(response) {
+  const contentRange = response.headers.get('content-range');
+  if (contentRange) {
+    const match = contentRange.match(/bytes\s+\d+-\d+\/(\d+|\*)/i);
+    if (match && match[1] !== '*') {
+      const parsed = parseInt(match[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
 
-    stream.on('data', (chunk) => {
-      if (downloaded < maxSize) {
-        const remaining = maxSize - downloaded;
-        const dataToAdd = chunk.slice(0, Math.min(chunk.length, remaining));
-        chunks.push(dataToAdd);
-        downloaded += dataToAdd.length;
+  const contentLength = response.headers.get('content-length');
+  if (contentLength) {
+    const parsed = parseInt(contentLength, 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
 
-        // Log progress every 1MB or when complete
-        const now = Date.now();
-        if (now - lastLog > 2000 || downloaded >= maxSize) {
-          console.log(`Downloaded: ${downloaded} / ${maxSize} bytes (${Math.round(downloaded / maxSize * 100)}%)`);
-          lastLog = now;
-        }
-
-        // Stop reading if we've reached the limit
-        if (downloaded >= maxSize) {
-          stream.destroy(); // Stop the stream
-          console.log('Download limit reached, stopping stream');
-        }
-      }
-    });
-
-    stream.on('end', () => {
-      console.log('Stream ended, total downloaded:', downloaded);
-      if (downloaded === 0) {
-        reject(new Error('No data received from stream'));
-      } else {
-        resolve(Buffer.concat(chunks));
-      }
-    });
-
-    stream.on('error', (error) => {
-      console.error('Stream error:', error);
-      reject(error);
-    });
-  });
+  return null;
 }
 
-async function analyzeWithMediaInfo(buffer) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function createRemoteMediaReader(url) {
+  const INITIAL_CHUNK_SIZE = 512 * 1024; // 512KB head prefetch
+  const RANGE_READ_AHEAD = 256 * 1024;   // 256KB minimum per on-demand range fetch
+  const MAX_FULL_FALLBACK_SIZE = 25 * 1024 * 1024; // 25MB cap when Range is unsupported
+  const MAX_TOTAL_RANGE_BYTES = 25 * 1024 * 1024;  // 25MB cap across all range fetches
+  const headersBase = {
+    'User-Agent': 'Mozilla/5.0 (compatible; MediaInfo-Bot/1.0)'
+  };
+
+  console.log('Starting remote media probe:', url);
+  const headResponse = await fetchWithTimeout(url, {
+    headers: {
+      ...headersBase,
+      'Range': `bytes=0-${INITIAL_CHUNK_SIZE - 1}`
+    }
+  }, 45000);
+
+  if (!headResponse.ok && headResponse.status !== 206) {
+    throw new Error(`HTTP ${headResponse.status}: ${headResponse.statusText}`);
+  }
+
+  const filename = parseFilenameFromResponse(headResponse, url);
+  const supportsRange = headResponse.status === 206;
+  const headerTotalSize = parseTotalSizeFromResponse(headResponse);
+
+  const headArrayBuffer = await headResponse.arrayBuffer();
+  let headBuffer = Buffer.from(headArrayBuffer);
+
+  if (!supportsRange && headBuffer.length > MAX_FULL_FALLBACK_SIZE) {
+    headBuffer = headBuffer.subarray(0, MAX_FULL_FALLBACK_SIZE);
+  }
+
+  const fileSize = headerTotalSize || headBuffer.length;
+  const cachedRanges = [{ start: 0, end: headBuffer.length, buffer: headBuffer }];
+  let totalDownloaded = headBuffer.length;
+
+  function findCachedSlice(offset, end) {
+    for (const entry of cachedRanges) {
+      if (offset >= entry.start && end <= entry.end) {
+        const relStart = offset - entry.start;
+        const relEnd = end - entry.start;
+        return new Uint8Array(entry.buffer.subarray(relStart, relEnd));
+      }
+    }
+    return null;
+  }
+
+  async function readChunk(chunkSize, offset) {
+    if (chunkSize <= 0 || offset >= fileSize) {
+      return new Uint8Array(0);
+    }
+
+    const end = Math.min(offset + chunkSize, fileSize);
+    const cached = findCachedSlice(offset, end);
+    if (cached) {
+      return cached;
+    }
+
+    if (!supportsRange || totalDownloaded >= MAX_TOTAL_RANGE_BYTES) {
+      return new Uint8Array(0);
+    }
+
+    // Fetch at least RANGE_READ_AHEAD bytes; if seeking near EOF, align to include the tail
+    const fetchSize = Math.max(end - offset, RANGE_READ_AHEAD);
+    let fetchStart = offset;
+    let fetchEnd = Math.min(fileSize, fetchStart + fetchSize);
+    if (fetchEnd === fileSize && fileSize > fetchSize) {
+      fetchStart = Math.max(0, fileSize - fetchSize);
+    }
+
+    const rangeResponse = await fetchWithTimeout(url, {
+      headers: {
+        ...headersBase,
+        'Range': `bytes=${fetchStart}-${fetchEnd - 1}`
+      }
+    }, 30000);
+
+    if (!rangeResponse.ok && rangeResponse.status !== 206) {
+      return new Uint8Array(0);
+    }
+
+    const rangeBuf = Buffer.from(await rangeResponse.arrayBuffer());
+    totalDownloaded += rangeBuf.length;
+
+    const actualStart = rangeResponse.status === 206 ? fetchStart : 0;
+    const actualEnd = actualStart + rangeBuf.length;
+    cachedRanges.push({ start: actualStart, end: actualEnd, buffer: rangeBuf });
+
+    if (offset >= actualStart && end <= actualEnd) {
+      return new Uint8Array(rangeBuf.subarray(offset - actualStart, end - actualStart));
+    }
+
+    return new Uint8Array(0);
+  }
+
+  return {
+    filename,
+    fileSize,
+    getSize: () => fileSize,
+    readChunk,
+    isPartial: () => totalDownloaded < fileSize
+  };
+}
+
+async function analyzeWithMediaInfo(source) {
   let mediaInfo = null;
 
   try {
-    // Validate buffer
-    if (!buffer || buffer.length === 0) {
+    const isBuffer = Buffer.isBuffer(source);
+    if (isBuffer && source.length === 0) {
       throw new Error('Empty or invalid buffer provided');
     }
 
+    const getSize = isBuffer ? () => source.length : source.getSize;
+    const readChunk = isBuffer
+      ? (chunkSize, offset) => {
+          const end = Math.min(offset + chunkSize, source.length);
+          return new Uint8Array(source.slice(offset, end));
+        }
+      : source.readChunk;
+
     console.log('=== MediaInfo Initialization Start ===');
-    console.log('Buffer size:', buffer.length);
+    console.log('Total size:', await getSize());
     console.log('Current directory:', process.cwd());
     console.log('__dirname:', __dirname);
 
@@ -479,15 +483,6 @@ async function analyzeWithMediaInfo(buffer) {
     });
 
     console.log('MediaInfo factory completed successfully');
-
-    // Define getSize function (required by analyzeData)
-    const getSize = () => buffer.length;
-
-    // Define readChunk function (required by analyzeData)
-    const readChunk = (chunkSize, offset) => {
-      const end = Math.min(offset + chunkSize, buffer.length);
-      return new Uint8Array(buffer.slice(offset, end));
-    };
 
     console.log('Starting media analysis...');
 

@@ -160,3 +160,7 @@ const MediaInfoFormatter = {
         return value;
     }
 };
+
+if (typeof window !== 'undefined') {
+    window.MediaInfoFormatter = MediaInfoFormatter;
+}

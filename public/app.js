@@ -247,6 +247,7 @@
         if (codecs.length) parts.push(codecs.slice(0, 2).join('/'));
         if (langs.length) parts.push(langs.slice(0, 2).join(', '));
         else if (first.Channels) parts.push(`${first.Channels} ch`);
+        if (first.BitRate) parts.push(this.formatBitrate(first.BitRate));
         return parts.join(' • ') || 'Audio stream';
       }
 
