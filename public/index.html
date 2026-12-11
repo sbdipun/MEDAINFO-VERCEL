@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 
 <head>
@@ -7,7 +7,7 @@
     <title>MediaInfo Analyzer</title>
     <link rel="icon"
         href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%232563eb'/><text x='50' y='68' text-anchor='middle' font-size='56' fill='white' font-family='Arial,sans-serif'>M</text></svg>">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="styles.css">
 </head>
 
@@ -33,28 +33,9 @@
                 <div class="url-input-group">
                     <input type="url" class="url-input" id="urlInput"
                         placeholder="Enter direct media URL (MP4, MKV, MP3, etc.)">
-                    <input type="number" class="thumb-count-input" id="thumbCountInput" min="1" max="8" value="5"
-                        title="Number of screenshots">
                     <button class="analyze-btn" id="analyzeUrlBtn">
                         <span class="btn-text">Analyze URL</span>
                     </button>
-                    <button class="analyze-btn" id="thumbUrlBtn" title="Generate thumbnails from random timestamps">
-                        <span class="btn-text">Thumbnails</span>
-                    </button>
-                </div>
-                <div id="thumbnailsGrid" class="thumbnails-grid" style="display: none;"></div>
-
-                <div class="compare-section">
-                    <div class="compare-inputs">
-                        <input type="url" class="url-input" id="compareUrlA" placeholder="Compare URL A">
-                        <input type="url" class="url-input" id="compareUrlB" placeholder="Compare URL B">
-                        <input type="number" class="thumb-count-input" id="compareCountInput" min="1" max="8" value="4"
-                            title="Number of thumbnail pairs">
-                        <button class="analyze-btn" id="compareBtn" title="Compare two URLs on same timestamps">
-                            <span class="btn-text">Compare SS</span>
-                        </button>
-                    </div>
-                    <div id="compareGrid" class="compare-grid" style="display: none;"></div>
                 </div>
             </div>
 
@@ -109,17 +90,22 @@
             <div class="results-section">
                 <div class="results-header">
                     <h2>Media Information</h2>
-                    <div style="display: flex; gap: 10px; align-items: center;">
+                    <div class="results-actions">
                         <div class="format-selector">
                             <button class="format-btn active" data-format="tree">Tree View</button>
                             <button class="format-btn" data-format="summary">Summary</button>
                         </div>
-                        <button class="analyze-btn" id="copyBtn" style="padding: 8px 16px; font-size: 14px;"
+                        <button class="action-chip" id="toggleAllBtn" type="button" title="Expand or collapse all tracks" style="display: none;">
+                            Collapse All
+                        </button>
+                        <button class="analyze-btn" id="copyBtn" style="padding: 8px 16px; font-size: 13px;"
                             title="Copy to clipboard">
                             Copy
                         </button>
                     </div>
                 </div>
+
+                <div class="track-bars" id="trackBars" style="display: none;"></div>
 
                 <div class="media-info-box" id="mediaInfoBox">
                     <div class="skeleton-loader" id="skeletonLoader">
@@ -144,6 +130,7 @@
                         <div class="skeleton-line short"></div>
                         <div class="skeleton-line long"></div>
                     </div>
+                    <div id="mediaInfoTree" class="media-info-tree" style="display: none;"></div>
                     <pre id="mediaInfoContent">Enter a URL or upload a file to analyze</pre>
                 </div>
             </div>
@@ -157,32 +144,6 @@
     </div>
 
     <script src="formatter.js"></script>
-    <script type="module" src="https://cdn.jsdelivr.net/npm/img-comparison-slider@8/dist/index.js"></script>
-    <div class="preview-modal" id="previewModal" style="display: none;">
-        <div class="preview-backdrop" id="previewBackdrop"></div>
-        <div class="preview-panel">
-            <div class="preview-toolbar">
-                <span class="preview-title" id="previewTitle">Image Preview</span>
-                <div class="preview-actions">
-                    <button class="preview-btn" id="previewZoomOut" type="button">-</button>
-                    <button class="preview-btn" id="previewZoomReset" type="button">100%</button>
-                    <button class="preview-btn" id="previewZoomIn" type="button">+</button>
-                    <button class="preview-btn preview-close" id="previewClose" type="button">Close</button>
-                </div>
-            </div>
-            <div class="preview-canvas" id="previewCanvas">
-                <div class="preview-single" id="previewSingleContainer">
-                    <img id="previewSingleImage" class="preview-image" alt="Preview">
-                </div>
-                <div class="preview-compare" id="previewCompareContainer" style="display: none;">
-                    <img-comparison-slider class="preview-compare-slider" id="previewCompareSlider">
-                        <img slot="first" id="previewCompareImageA" alt="Compare A">
-                        <img slot="second" id="previewCompareImageB" alt="Compare B">
-                    </img-comparison-slider>
-                </div>
-            </div>
-        </div>
-    </div>
     <script src="app.js"></script>
 </body>
 

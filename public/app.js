@@ -1,8 +1,10 @@
-﻿(() => {
+(() => {
   class MediaInfoAPIClient {
     constructor() {
       this.apiUrl = '/api/mediainfo';
       this.currentData = null;
+      this.lastPlainText = '';
+      this.activeTrackFilter = 'all';
       this.checkAPI();
     }
 
@@ -32,6 +34,7 @@
       }
 
       this.showProgress(true, 'Analyzing URL...');
+      this.activeTrackFilter = 'all';
       this.hideError();
       this.showSkeleton(true);
       this.showInfoPanel(true);
@@ -60,39 +63,6 @@
       }
     }
 
-    async generateThumbnailsFromUrl(url, count = 5) {
-      if (!this.isValidUrl(url)) {
-        throw new Error('Please enter a valid URL.');
-      }
-      const safeCount = Math.max(1, Math.min(8, parseInt(count, 10) || 5));
-
-      this.showProgress(true, 'Generating thumbnails...');
-      this.hideError();
-      this.updateStatus('Generating thumbnails...', 'info');
-
-      try {
-        const response = await fetch(this.apiUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'generateThumbnails',
-            url,
-            count: safeCount,
-            mode: 'random'
-          })
-        });
-        const result = await this.parseResponse(response);
-
-        return result.thumbnails || [];
-      } catch (error) {
-        this.showError(`Thumbnail generation failed: ${error.message}`);
-        this.updateStatus('Failed', 'error');
-        throw error;
-      } finally {
-        this.showProgress(false);
-      }
-    }
-
     async analyzeFromFile(file) {
       if (!file) {
         throw new Error('Please select a file.');
@@ -103,6 +73,7 @@
       }
 
       this.showProgress(true, 'Uploading and analyzing file...');
+      this.activeTrackFilter = 'all';
       this.hideError();
       this.showSkeleton(true);
       this.showInfoPanel(true);
@@ -140,39 +111,6 @@
       }
     }
 
-    async compareThumbnailPairs(urlA, urlB, count = 4) {
-      if (!this.isValidUrl(urlA) || !this.isValidUrl(urlB)) {
-        throw new Error('Please enter two valid URLs.');
-      }
-      const safeCount = Math.max(1, Math.min(8, parseInt(count, 10) || 4));
-
-      this.showProgress(true, 'Comparing thumbnails...');
-      this.hideError();
-      this.updateStatus('Generating comparison pairs...', 'info');
-
-      try {
-        const response = await fetch(this.apiUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'compareThumbnails',
-            urlA,
-            urlB,
-            count: safeCount,
-            mode: 'random'
-          })
-        });
-        const result = await this.parseResponse(response);
-        return result.pairs || [];
-      } catch (error) {
-        this.showError(`Comparison failed: ${error.message}`);
-        this.updateStatus('Failed', 'error');
-        throw error;
-      } finally {
-        this.showProgress(false);
-      }
-    }
-
     async parseResponse(response) {
       const raw = await response.text();
       let parsed;
@@ -181,7 +119,7 @@
         parsed = raw ? JSON.parse(raw) : {};
       } catch (_error) {
         if (response.status === 504 || (raw || '').includes('FUNCTION_INVOCATION_TIMEOUT')) {
-          throw new Error('Server timed out while generating thumbnails. Try fewer pairs (1-3) or use faster direct media URLs.');
+          throw new Error('Server timed out while analyzing media.');
         }
         const preview = (raw || '').replace(/\s+/g, ' ').slice(0, 180);
         throw new Error(`Server returned non-JSON response (HTTP ${response.status}): ${preview || 'empty body'}`);
@@ -229,22 +167,342 @@
       this.showSkeleton(false);
 
       const contentEl = document.getElementById('mediaInfoContent');
+      const treeEl = document.getElementById('mediaInfoTree');
+      const trackBarsEl = document.getElementById('trackBars');
+      const toggleAllBtn = document.getElementById('toggleAllBtn');
       const activeFormatBtn = document.querySelector('.format-btn.active');
       const resultsSection = document.querySelector('.results-section');
       if (!contentEl || !activeFormatBtn || !resultsSection) return;
 
       const format = activeFormatBtn.dataset.format;
-      const tracks = data?.media?.track || data;
+      const tracks = data?.media?.track || [];
+      const fallbackData = tracks.length ? tracks : data;
 
-      let text = '';
       if (format === 'summary') {
-        text = this.formatAsSummary(data);
+        const text = this.formatAsSummary(data);
+        this.lastPlainText = text || '';
+        contentEl.textContent = text || 'No media info returned.';
+        contentEl.style.display = 'block';
+        if (treeEl) treeEl.style.display = 'none';
+        if (trackBarsEl) trackBarsEl.style.display = 'none';
+        if (toggleAllBtn) toggleAllBtn.style.display = 'none';
       } else {
-        text = this.formatAsTree(tracks);
+        const plainText = this.formatAsTree(fallbackData);
+        this.lastPlainText = plainText || '';
+
+        if (tracks.length && treeEl) {
+          this.renderTrackBars(tracks);
+          this.renderTreeView(tracks);
+          contentEl.style.display = 'none';
+          treeEl.style.display = 'flex';
+          if (trackBarsEl) trackBarsEl.style.display = 'grid';
+          if (toggleAllBtn) {
+            toggleAllBtn.style.display = 'inline-flex';
+            toggleAllBtn.textContent = 'Collapse All';
+          }
+        } else {
+          contentEl.textContent = plainText || 'No media info returned.';
+          contentEl.style.display = 'block';
+          if (treeEl) treeEl.style.display = 'none';
+          if (trackBarsEl) trackBarsEl.style.display = 'none';
+          if (toggleAllBtn) toggleAllBtn.style.display = 'none';
+        }
       }
 
-      contentEl.textContent = text || 'No media info returned.';
       resultsSection.style.display = 'block';
+    }
+
+    getTrackCategory(type) {
+      if (type === 'General') return 'general';
+      if (type === 'Video') return 'video';
+      if (type === 'Audio') return 'audio';
+      if (type === 'Text') return 'subs';
+      return 'other';
+    }
+
+    getTrackSummary(category, trackList) {
+      if (!trackList.length) return 'None detected';
+      const first = trackList[0];
+
+      if (category === 'general') {
+        const parts = [];
+        if (first.Format) parts.push(first.Format);
+        if (first.Duration) parts.push(this.formatDuration(first.Duration));
+        if (first.FileSize) parts.push(this.formatBytes(parseInt(first.FileSize, 10)));
+        return parts.join(' • ') || 'Container info';
+      }
+
+      if (category === 'video') {
+        const parts = [];
+        if (first.Format) parts.push(first.Format);
+        if (first.Width && first.Height) parts.push(`${first.Width}×${first.Height}`);
+        if (first.FrameRate) parts.push(`${first.FrameRate} fps`);
+        return parts.join(' • ') || 'Video stream';
+      }
+
+      if (category === 'audio') {
+        const codecs = [...new Set(trackList.map((t) => t.Format).filter(Boolean))];
+        const langs = [...new Set(trackList.map((t) => this.formatLanguage(t.Language)).filter((l) => l && l !== 'Unknown'))];
+        const parts = [];
+        if (codecs.length) parts.push(codecs.slice(0, 2).join('/'));
+        if (langs.length) parts.push(langs.slice(0, 2).join(', '));
+        else if (first.Channels) parts.push(`${first.Channels} ch`);
+        return parts.join(' • ') || 'Audio stream';
+      }
+
+      if (category === 'subs') {
+        const formats = [...new Set(trackList.map((t) => t.Format).filter(Boolean))];
+        const langs = [...new Set(trackList.map((t) => this.formatLanguage(t.Language)).filter((l) => l && l !== 'Unknown'))];
+        const parts = [];
+        if (formats.length) parts.push(formats.slice(0, 2).join('/'));
+        if (langs.length) parts.push(langs.slice(0, 3).join(', '));
+        return parts.join(' • ') || 'Subtitle stream';
+      }
+
+      return `${trackList.length} track(s)`;
+    }
+
+    renderTrackBars(tracks) {
+      const container = document.getElementById('trackBars');
+      if (!container) return;
+
+      const grouped = {
+        general: [],
+        video: [],
+        audio: [],
+        subs: []
+      };
+
+      tracks.forEach((track) => {
+        const cat = this.getTrackCategory(track['@type']);
+        if (grouped[cat]) grouped[cat].push(track);
+      });
+
+      const barDefs = [
+        { key: 'general', label: 'General', icon: 'G' },
+        { key: 'video', label: 'Video', icon: 'V' },
+        { key: 'audio', label: 'Audio', icon: 'A' },
+        { key: 'subs', label: 'Subs', icon: 'S' }
+      ];
+
+      container.innerHTML = '';
+      barDefs.forEach(({ key, label, icon }) => {
+        const list = grouped[key];
+        const bar = document.createElement('button');
+        bar.type = 'button';
+        bar.className = `track-bar track-bar-${key}`;
+        if (list.length === 0) bar.classList.add('is-empty');
+        if (this.activeTrackFilter === key) bar.classList.add('is-active');
+
+        const top = document.createElement('div');
+        top.className = 'track-bar-top';
+
+        const titleWrap = document.createElement('span');
+        titleWrap.className = 'track-bar-title';
+
+        const iconEl = document.createElement('span');
+        iconEl.className = 'track-bar-icon';
+        iconEl.textContent = icon;
+
+        const nameEl = document.createElement('span');
+        nameEl.textContent = label;
+
+        titleWrap.appendChild(iconEl);
+        titleWrap.appendChild(nameEl);
+
+        const countEl = document.createElement('span');
+        countEl.className = 'track-bar-count';
+        countEl.textContent = String(list.length);
+
+        top.appendChild(titleWrap);
+        top.appendChild(countEl);
+
+        const meta = document.createElement('div');
+        meta.className = 'track-bar-meta';
+        meta.textContent = this.getTrackSummary(key, list);
+
+        bar.appendChild(top);
+        bar.appendChild(meta);
+
+        bar.addEventListener('click', () => {
+          if (list.length === 0) return;
+          this.activeTrackFilter = this.activeTrackFilter === key ? 'all' : key;
+          this.renderTrackBars(tracks);
+          this.renderTreeView(tracks);
+        });
+
+        container.appendChild(bar);
+      });
+    }
+
+    getTrackTitle(track, index) {
+      const type = track['@type'] || 'Track';
+      const order = track['@typeorder'] || index;
+      if (type === 'General') return 'General';
+      if (type === 'Video') return `Video #${track['@typeorder'] || 1}`;
+      if (type === 'Audio') return `Audio #${order}`;
+      if (type === 'Text') return `Subtitle #${order}`;
+      return `${type} #${order}`;
+    }
+
+    getTrackPills(track) {
+      const type = track['@type'];
+      const pills = [];
+      if (type === 'General') {
+        if (track.Format) pills.push(track.Format);
+        if (track.Duration) pills.push(this.formatDuration(track.Duration));
+        if (track.OverallBitRate) pills.push(this.formatBitrate(track.OverallBitRate));
+      } else if (type === 'Video') {
+        if (track.Format) pills.push(track.Format);
+        if (track.Width && track.Height) pills.push(`${track.Width}×${track.Height}`);
+        if (track.FrameRate) pills.push(`${track.FrameRate} fps`);
+        if (track.BitRate) pills.push(this.formatBitrate(track.BitRate));
+      } else if (type === 'Audio') {
+        if (track.Format) pills.push(track.Format);
+        if (track.Channels) pills.push(`${track.Channels} ch`);
+        if (track.Language) pills.push(this.formatLanguage(track.Language));
+        if (track.BitRate) pills.push(this.formatBitrate(track.BitRate));
+      } else if (type === 'Text') {
+        if (track.Format) pills.push(track.Format);
+        if (track.Language) pills.push(this.formatLanguage(track.Language));
+        if (track.Title) pills.push(track.Title);
+      }
+      return pills.filter(Boolean).slice(0, 4);
+    }
+
+    buildTreeNode(entries) {
+      const list = document.createElement('div');
+      list.className = 'tree-branch';
+
+      entries.forEach(([key, value]) => {
+        if (value && typeof value === 'object') {
+          const group = document.createElement('div');
+          group.className = 'tree-group';
+
+          const header = document.createElement('button');
+          header.type = 'button';
+          header.className = 'tree-group-toggle';
+
+          const chevron = document.createElement('span');
+          chevron.className = 'tree-chevron';
+          chevron.textContent = '▾';
+
+          const keyEl = document.createElement('span');
+          keyEl.className = 'tree-key';
+          keyEl.textContent = key;
+
+          const countEl = document.createElement('span');
+          countEl.className = 'tree-subcount';
+          const childEntries = Array.isArray(value)
+            ? value.map((v, idx) => [`[${idx}]`, v])
+            : Object.entries(value);
+          countEl.textContent = `${childEntries.length} items`;
+
+          header.appendChild(chevron);
+          header.appendChild(keyEl);
+          header.appendChild(countEl);
+
+          const body = this.buildTreeNode(childEntries);
+          header.addEventListener('click', () => {
+            group.classList.toggle('is-collapsed');
+          });
+
+          group.appendChild(header);
+          group.appendChild(body);
+          list.appendChild(group);
+        } else {
+          const row = document.createElement('div');
+          row.className = 'tree-row';
+
+          const keyEl = document.createElement('span');
+          keyEl.className = 'tree-key';
+          keyEl.textContent = key;
+
+          const formatted = this.formatValue(key, value);
+          const valEl = document.createElement('span');
+          const rawNum = typeof value === 'number' || (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim()));
+          valEl.className = rawNum ? 'tree-value tree-number' : 'tree-value';
+          valEl.textContent = formatted !== undefined && formatted !== null ? String(formatted) : '';
+
+          row.appendChild(keyEl);
+          row.appendChild(valEl);
+          list.appendChild(row);
+        }
+      });
+
+      return list;
+    }
+
+    renderTreeView(tracks) {
+      const treeEl = document.getElementById('mediaInfoTree');
+      if (!treeEl) return;
+
+      treeEl.innerHTML = '';
+      const filtered = this.activeTrackFilter === 'all'
+        ? tracks
+        : tracks.filter((t) => this.getTrackCategory(t['@type']) === this.activeTrackFilter);
+
+      if (!filtered.length) {
+        const empty = document.createElement('div');
+        empty.className = 'tree-empty';
+        empty.textContent = 'No tracks match the selected filter.';
+        treeEl.appendChild(empty);
+        return;
+      }
+
+      filtered.forEach((track, idx) => {
+        const category = this.getTrackCategory(track['@type']);
+        const card = document.createElement('div');
+        card.className = `tree-track tree-track-${category}`;
+
+        const header = document.createElement('button');
+        header.type = 'button';
+        header.className = 'tree-track-header';
+
+        const left = document.createElement('div');
+        left.className = 'tree-track-left';
+
+        const chevron = document.createElement('span');
+        chevron.className = 'tree-chevron';
+        chevron.textContent = '▾';
+
+        const badge = document.createElement('span');
+        badge.className = `tree-track-badge badge-${category}`;
+        badge.textContent = category === 'subs' ? 'SUBS' : (track['@type'] || 'TRACK').toUpperCase();
+
+        const title = document.createElement('span');
+        title.className = 'tree-track-title';
+        title.textContent = this.getTrackTitle(track, idx + 1);
+
+        left.appendChild(chevron);
+        left.appendChild(badge);
+        left.appendChild(title);
+
+        const pillsWrap = document.createElement('div');
+        pillsWrap.className = 'tree-track-pills';
+        this.getTrackPills(track).forEach((pillText) => {
+          const pill = document.createElement('span');
+          pill.className = 'tree-pill';
+          pill.textContent = pillText;
+          pillsWrap.appendChild(pill);
+        });
+
+        header.appendChild(left);
+        header.appendChild(pillsWrap);
+
+        const entries = Object.entries(track).filter(([k]) => k !== '@type' && k !== '@typeorder');
+        const body = document.createElement('div');
+        body.className = 'tree-track-body';
+        body.appendChild(this.buildTreeNode(entries));
+
+        header.addEventListener('click', () => {
+          card.classList.toggle('is-collapsed');
+        });
+
+        card.appendChild(header);
+        card.appendChild(body);
+        treeEl.appendChild(card);
+      });
     }
 
     formatAsTree(data, level = 0, parentKey = '') {
@@ -381,10 +639,14 @@
     showSkeleton(show) {
       const skeleton = document.getElementById('skeletonLoader');
       const content = document.getElementById('mediaInfoContent');
+      const treeEl = document.getElementById('mediaInfoTree');
       if (!skeleton || !content) return;
 
       skeleton.style.display = show ? 'block' : 'none';
-      content.style.display = show ? 'none' : 'block';
+      if (show) {
+        content.style.display = 'none';
+        if (treeEl) treeEl.style.display = 'none';
+      }
     }
 
     showInfoPanel(show) {
@@ -477,13 +739,13 @@
     });
   }
 
-  function setupCopyButton() {
+  function setupCopyButton(client) {
     const copyBtn = document.getElementById('copyBtn');
     const contentEl = document.getElementById('mediaInfoContent');
     if (!copyBtn || !contentEl) return;
 
     copyBtn.addEventListener('click', async () => {
-      const text = contentEl.textContent || '';
+      const text = client.lastPlainText || contentEl.textContent || '';
       try {
         await navigator.clipboard.writeText(text);
         const previous = copyBtn.textContent;
@@ -494,6 +756,20 @@
       } catch (_error) {
         alert('Clipboard copy failed.');
       }
+    });
+  }
+
+  function setupToggleAllButton() {
+    const toggleAllBtn = document.getElementById('toggleAllBtn');
+    const treeEl = document.getElementById('mediaInfoTree');
+    if (!toggleAllBtn || !treeEl) return;
+
+    toggleAllBtn.addEventListener('click', () => {
+      const tracks = Array.from(treeEl.querySelectorAll('.tree-track'));
+      if (!tracks.length) return;
+      const anyExpanded = tracks.some((t) => !t.classList.contains('is-collapsed'));
+      tracks.forEach((t) => t.classList.toggle('is-collapsed', anyExpanded));
+      toggleAllBtn.textContent = anyExpanded ? 'Expand All' : 'Collapse All';
     });
   }
 
@@ -510,255 +786,23 @@
     });
   }
 
-  function renderThumbnails(thumbnails) {
-    const grid = document.getElementById('thumbnailsGrid');
-    if (!grid) return;
-
-    if (!thumbnails || !thumbnails.length) {
-      grid.style.display = 'none';
-      grid.innerHTML = '';
-      return;
-    }
-
-    grid.innerHTML = '';
-    thumbnails.forEach((t) => {
-      const item = document.createElement('div');
-      item.className = 'thumbnail-item';
-
-      const img = document.createElement('img');
-      img.className = 'thumbnail-img';
-      img.alt = `Thumbnail at ${t.timestamp || ''}`;
-      img.src = t.data;
-
-      const info = document.createElement('div');
-      info.className = 'thumbnail-info';
-      const label = document.createElement('div');
-      label.className = 'thumbnail-timestamp';
-      label.textContent = t.timestamp || '';
-      info.appendChild(label);
-
-      const download = document.createElement('button');
-      download.className = 'thumbnail-download';
-      download.type = 'button';
-      download.textContent = 'Download';
-      download.addEventListener('click', () => {
-        const a = document.createElement('a');
-        a.href = t.data;
-        a.download = `thumbnail-${t.index || 0}.png`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      });
-
-      const preview = document.createElement('button');
-      preview.className = 'thumbnail-preview';
-      preview.type = 'button';
-      preview.textContent = 'Preview';
-      preview.addEventListener('click', () => {
-        window.openPreviewModal(t.data, `Thumbnail ${t.index || ''} - ${t.timestamp || ''}`);
-      });
-
-      item.appendChild(img);
-      item.appendChild(preview);
-      item.appendChild(download);
-      item.appendChild(info);
-      grid.appendChild(item);
-    });
-
-    grid.style.display = 'grid';
-  }
-
-  function renderComparePairs(pairs) {
-    const grid = document.getElementById('compareGrid');
-    if (!grid) return;
-
-    if (!pairs || !pairs.length) {
-      grid.style.display = 'none';
-      grid.innerHTML = '';
-      return;
-    }
-
-    grid.innerHTML = '';
-    pairs.forEach((pair) => {
-      const card = document.createElement('div');
-      card.className = 'compare-item';
-
-      const label = document.createElement('div');
-      label.className = 'compare-label';
-      label.textContent = pair.timestamp || '';
-
-      const row = document.createElement('div');
-      row.className = 'compare-row';
-
-      const colA = document.createElement('div');
-      colA.className = 'compare-col';
-      const titleA = document.createElement('div');
-      titleA.className = 'compare-title';
-      titleA.textContent = 'URL A';
-      const imgA = document.createElement('img');
-      imgA.className = 'compare-img';
-      imgA.src = pair.imageA;
-      imgA.alt = `URL A at ${pair.timestamp || ''}`;
-      imgA.addEventListener('click', () => {
-        window.openComparePreviewModal(
-          pair.imageA,
-          pair.imageB,
-          `Compare - ${pair.timestamp || ''}`,
-          'URL A',
-          'URL B'
-        );
-      });
-      colA.appendChild(titleA);
-      colA.appendChild(imgA);
-
-      const colB = document.createElement('div');
-      colB.className = 'compare-col';
-      const titleB = document.createElement('div');
-      titleB.className = 'compare-title';
-      titleB.textContent = 'URL B';
-      const imgB = document.createElement('img');
-      imgB.className = 'compare-img';
-      imgB.src = pair.imageB;
-      imgB.alt = `URL B at ${pair.timestamp || ''}`;
-      imgB.addEventListener('click', () => {
-        window.openComparePreviewModal(
-          pair.imageA,
-          pair.imageB,
-          `Compare - ${pair.timestamp || ''}`,
-          'URL A',
-          'URL B'
-        );
-      });
-      colB.appendChild(titleB);
-      colB.appendChild(imgB);
-
-      row.appendChild(colA);
-      row.appendChild(colB);
-      card.appendChild(label);
-      card.appendChild(row);
-      grid.appendChild(card);
-    });
-
-    grid.style.display = 'grid';
-  }
-
-  function setupPreviewModal() {
-    const modal = document.getElementById('previewModal');
-    const backdrop = document.getElementById('previewBackdrop');
-    const closeBtn = document.getElementById('previewClose');
-    const zoomInBtn = document.getElementById('previewZoomIn');
-    const zoomOutBtn = document.getElementById('previewZoomOut');
-    const zoomResetBtn = document.getElementById('previewZoomReset');
-    const previewSingleContainer = document.getElementById('previewSingleContainer');
-    const previewSingleImage = document.getElementById('previewSingleImage');
-    const previewCompareContainer = document.getElementById('previewCompareContainer');
-    const previewCompareSlider = document.getElementById('previewCompareSlider');
-    const previewCompareImageA = document.getElementById('previewCompareImageA');
-    const previewCompareImageB = document.getElementById('previewCompareImageB');
-    const previewTitle = document.getElementById('previewTitle');
-
-    if (!modal || !backdrop || !closeBtn || !zoomInBtn || !zoomOutBtn || !zoomResetBtn ||
-      !previewSingleContainer || !previewSingleImage ||
-      !previewCompareContainer || !previewCompareSlider || !previewCompareImageA || !previewCompareImageB ||
-      !previewTitle) {
-      return;
-    }
-
-    let zoom = 1;
-    let activeTarget = null;
-    const ZOOM_MIN = 0.1;
-    const ZOOM_MAX = 8;
-    const ZOOM_STEP = 0.2;
-
-    function applyZoom() {
-      if (activeTarget) {
-        activeTarget.style.transform = `scale(${zoom})`;
-      }
-      zoomResetBtn.textContent = `${Math.round(zoom * 100)}%`;
-    }
-
-    function closeModal() {
-      modal.style.display = 'none';
-      previewSingleImage.src = '';
-      previewCompareImageA.src = '';
-      previewCompareImageB.src = '';
-      activeTarget = null;
-    }
-
-    function openSingleModal(src, title) {
-      previewSingleContainer.style.display = 'block';
-      previewCompareContainer.style.display = 'none';
-      previewSingleImage.src = src;
-      activeTarget = previewSingleImage;
-      previewTitle.textContent = title || 'Image Preview';
-      zoom = 1;
-      applyZoom();
-      modal.style.display = 'block';
-    }
-
-    function openCompareModal(srcA, srcB, title) {
-      previewSingleContainer.style.display = 'none';
-      previewCompareContainer.style.display = 'block';
-      previewCompareImageA.src = srcA;
-      previewCompareImageB.src = srcB;
-      activeTarget = previewCompareSlider;
-      previewTitle.textContent = title || 'Image Compare Preview';
-      zoom = 1;
-      applyZoom();
-      modal.style.display = 'block';
-    }
-
-    zoomInBtn.addEventListener('click', () => {
-      zoom = Math.min(ZOOM_MAX, zoom + ZOOM_STEP);
-      applyZoom();
-    });
-
-    zoomOutBtn.addEventListener('click', () => {
-      zoom = Math.max(ZOOM_MIN, zoom - ZOOM_STEP);
-      applyZoom();
-    });
-
-    zoomResetBtn.addEventListener('click', () => {
-      zoom = 1;
-      applyZoom();
-    });
-
-    backdrop.addEventListener('click', closeModal);
-    closeBtn.addEventListener('click', closeModal);
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && modal.style.display === 'block') {
-        closeModal();
-      }
-    });
-
-    window.openPreviewModal = openSingleModal;
-    window.openComparePreviewModal = openCompareModal;
-  }
-
   function init() {
     const client = new MediaInfoAPIClient();
 
     const urlInput = document.getElementById('urlInput');
-    const thumbCountInput = document.getElementById('thumbCountInput');
-    const compareUrlA = document.getElementById('compareUrlA');
-    const compareUrlB = document.getElementById('compareUrlB');
-    const compareCountInput = document.getElementById('compareCountInput');
     const analyzeUrlBtn = document.getElementById('analyzeUrlBtn');
-    const thumbUrlBtn = document.getElementById('thumbUrlBtn');
-    const compareBtn = document.getElementById('compareBtn');
     const fileInput = document.getElementById('fileInput');
     const analyzeFileBtn = document.getElementById('analyzeFileBtn');
 
     setupTabs();
     setupThemeToggle();
-    setupCopyButton();
+    setupCopyButton(client);
+    setupToggleAllButton();
     setupFormatButtons(client);
-    setupPreviewModal();
 
     if (analyzeUrlBtn && urlInput) {
       analyzeUrlBtn.addEventListener('click', async () => {
         const url = urlInput.value.trim();
-        renderThumbnails([]);
         setButtonLoading(analyzeUrlBtn, true, 'Analyze URL');
         try {
           await client.analyzeFromUrl(url);
@@ -773,43 +817,6 @@
         if (event.key !== 'Enter') return;
         event.preventDefault();
         analyzeUrlBtn.click();
-      });
-    }
-
-    if (thumbUrlBtn && urlInput) {
-      thumbUrlBtn.addEventListener('click', async () => {
-        const url = urlInput.value.trim();
-        const thumbCount = thumbCountInput ? thumbCountInput.value : 5;
-        renderComparePairs([]);
-        setButtonLoading(thumbUrlBtn, true, 'Thumbnails');
-        try {
-          const thumbnails = await client.generateThumbnailsFromUrl(url, thumbCount);
-          renderThumbnails(thumbnails);
-          client.updateStatus('Thumbnails generated!', 'success');
-        } catch (_error) {
-          renderThumbnails([]);
-        } finally {
-          setButtonLoading(thumbUrlBtn, false, 'Thumbnails');
-        }
-      });
-    }
-
-    if (compareBtn && compareUrlA && compareUrlB) {
-      compareBtn.addEventListener('click', async () => {
-        const urlA = compareUrlA.value.trim();
-        const urlB = compareUrlB.value.trim();
-        const pairCount = compareCountInput ? compareCountInput.value : 4;
-        renderThumbnails([]);
-        setButtonLoading(compareBtn, true, 'Compare SS');
-        try {
-          const pairs = await client.compareThumbnailPairs(urlA, urlB, pairCount);
-          renderComparePairs(pairs);
-          client.updateStatus('Comparison generated!', 'success');
-        } catch (_error) {
-          renderComparePairs([]);
-        } finally {
-          setButtonLoading(compareBtn, false, 'Compare SS');
-        }
       });
     }
 
