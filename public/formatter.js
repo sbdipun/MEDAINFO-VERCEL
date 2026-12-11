@@ -100,7 +100,7 @@ const MediaInfoFormatter = {
         rate = parseFloat(rate);
         if (isNaN(rate)) return rate;
 
-        if (key && key.toLowerCase().includes('sample')) {
+        if (key && (key.toLowerCase().includes('sample') || key.toLowerCase().includes('sampling'))) {
             if (rate >= 1000) {
                 return `${(rate / 1000).toFixed(1)} KHz`;
             }

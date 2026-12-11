@@ -210,6 +210,9 @@ async function handleUrlAnalysis(bodyBuffer, res) {
       readChunk: remote.readChunk
     });
 
+    // Fix fragmented MP4 (DASH/CMAF) audio-only files where MediaInfo stops after the first fragment
+    await refineFragmentedAudioMediaInfo(mediaInfo, remote);
+
     // Get file info
     const fileInfo = {
       url: url,
@@ -414,8 +417,134 @@ async function createRemoteMediaReader(url) {
     fileSize,
     getSize: () => fileSize,
     readChunk,
+    getHeadBuffer: () => headBuffer,
     isPartial: () => totalDownloaded < fileSize
   };
+}
+
+function parseMp4BoxesInBuffer(buf) {
+  const boxes = [];
+  let pos = 0;
+  while (pos + 8 <= buf.length) {
+    let size = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    let headerLen = 8;
+    if (size === 1) {
+      if (pos + 16 > buf.length) break;
+      size = Number(buf.readBigUInt64BE(pos + 8));
+      headerLen = 16;
+    } else if (size === 0) {
+      size = buf.length - pos;
+    }
+    if (size < headerLen) break;
+    boxes.push({ type, start: pos, size, headerLen, payloadStart: pos + headerLen });
+    pos += size;
+  }
+  return boxes;
+}
+
+function detectEac3BitrateFromMdat(buf, mdatStart, mdatEnd) {
+  const scanEnd = Math.min(buf.length, mdatEnd);
+  const sampleRates = [48000, 44100, 32000];
+  const reducedRates = [24000, 22050, 16000];
+  const blockCounts = [1, 2, 3, 6];
+
+  for (let i = mdatStart; i + 6 < scanEnd; i++) {
+    if (buf[i] !== 0x0b || buf[i + 1] !== 0x77) continue;
+
+    const word1 = buf.readUInt16BE(i + 2);
+    const strmtyp = (word1 >> 14) & 0x03;
+    if (strmtyp === 3) continue;
+
+    const frameBytes = ((word1 & 0x07ff) + 1) * 2;
+    if (frameBytes < 8 || i + frameBytes + 2 > scanEnd) continue;
+
+    const byte4 = buf[i + 4];
+    const fscod = (byte4 >> 6) & 0x03;
+    const fscod2OrBlocks = (byte4 >> 4) & 0x03;
+    const bsid = (buf[i + 5] >> 3) & 0x1f;
+
+    // E-AC-3 uses bsid 11..16
+    if (bsid < 11 || bsid > 16) continue;
+
+    // Confirm consecutive syncword at i + frameBytes
+    if (buf[i + frameBytes] !== 0x0b || buf[i + frameBytes + 1] !== 0x77) continue;
+
+    let sampleRate;
+    let blocks;
+    if (fscod === 3) {
+      if (fscod2OrBlocks === 3) continue;
+      sampleRate = reducedRates[fscod2OrBlocks];
+      blocks = 6;
+    } else {
+      sampleRate = sampleRates[fscod];
+      blocks = blockCounts[fscod2OrBlocks];
+    }
+
+    const samplesPerFrame = 256 * blocks;
+    const bitRate = Math.round((frameBytes * 8 * sampleRate) / samplesPerFrame);
+    return { bitRate, sampleRate, samplesPerFrame, frameBytes };
+  }
+  return null;
+}
+
+async function refineFragmentedAudioMediaInfo(mediaInfo, remote) {
+  const tracks = mediaInfo?.media?.track;
+  if (!Array.isArray(tracks) || !tracks.length) return;
+
+  const general = tracks.find((t) => t['@type'] === 'General');
+  const audioTracks = tracks.filter((t) => t['@type'] === 'Audio');
+  const hasVideo = tracks.some((t) => t['@type'] === 'Video');
+
+  if (!general || hasVideo || audioTracks.length !== 1) return;
+  if (general.Format !== 'MPEG-4') return;
+
+  const footerSize = Number(general.FooterSize || 0);
+  const dataSize = Number(general.DataSize || 0);
+  if (!(footerSize > 0 && footerSize > dataSize * 5 && remote.fileSize > 1024 * 1024)) {
+    return;
+  }
+
+  const audio = audioTracks[0];
+  if (audio.Format !== 'E-AC-3' || audio.BitRate) return;
+
+  const headBuf = remote.getHeadBuffer ? remote.getHeadBuffer() : null;
+  if (!headBuf || !headBuf.length) return;
+
+  const boxes = parseMp4BoxesInBuffer(headBuf);
+  const moofBox = boxes.find((b) => b.type === 'moof');
+  const mdatBox = boxes.find((b) => b.type === 'mdat');
+  if (!mdatBox) return;
+
+  const eac3 = detectEac3BitrateFromMdat(headBuf, mdatBox.payloadStart, mdatBox.start + mdatBox.size);
+  if (!eac3 || !eac3.bitRate) return;
+
+  // Estimate container overhead ratio from the first moof + mdat fragment
+  let payloadRatio = 0.992;
+  if (moofBox && mdatBox.size > mdatBox.headerLen) {
+    const payloadBytes = mdatBox.size - mdatBox.headerLen;
+    const fragmentBytes = moofBox.size + mdatBox.size;
+    if (fragmentBytes > 0 && payloadBytes > 0) {
+      payloadRatio = payloadBytes / fragmentBytes;
+    }
+  }
+
+  const headerSize = Number(general.HeaderSize || 0);
+  const effectivePayloadBytes = Math.max(0, remote.fileSize - headerSize) * payloadRatio;
+  const actualDuration = (effectivePayloadBytes * 8) / eac3.bitRate;
+  if (!Number.isFinite(actualDuration) || actualDuration <= 0) return;
+
+  const durationStr = actualDuration.toFixed(3);
+  const overallBitRate = Math.round((remote.fileSize * 8) / actualDuration);
+  const samplingCount = Math.round(actualDuration * eac3.sampleRate);
+  const frameCount = Math.round(samplingCount / eac3.samplesPerFrame);
+
+  general.Duration = durationStr;
+  general.OverallBitRate = String(overallBitRate);
+  audio.Duration = durationStr;
+  audio.BitRate = String(eac3.bitRate);
+  audio.SamplingCount = String(samplingCount);
+  audio.FrameCount = String(frameCount);
 }
 
 async function analyzeWithMediaInfo(source) {
